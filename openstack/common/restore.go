@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 
 	"github.com/PlakarKorp/integrations/openstack/common/attach"
@@ -69,6 +70,7 @@ func (c *Client) ResolveDiskTransfer(ctx context.Context, transfer Transfer, met
 	case transfer == TransferAttach:
 		return resolved, fmt.Errorf("openstack_transfer=attach: volume %q: %w; glance or auto restores it through Glance", metadata.Volume.ID, err)
 	default:
+		log.Printf("openstack: volume %q: %v; going through Glance", metadata.Volume.ID, err)
 		return resolved, nil
 	}
 }

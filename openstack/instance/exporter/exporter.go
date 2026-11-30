@@ -81,6 +81,7 @@ func NewExporter(ctx context.Context, opts *integration.Options, proto string, p
 	if attachServerID == common.SpawnLocation {
 		attachServerID = ""
 	}
+	log.Printf("openstack-instance: restoring to %q with openstack_transfer=%s", params["location"], cfg.Transfer)
 	return &Exporter{client: clients[0], disks: map[string]*diskRestore{}, attachServerID: attachServerID, transfer: cfg.Transfer}, nil
 }
 
@@ -236,10 +237,12 @@ func (exp *Exporter) handleDisk(ctx context.Context, serverMetadata *common.Serv
 		if err != nil || written {
 			return err
 		}
+		log.Printf("openstack-instance: disk %q: uploading it to a Glance image", id)
 		image, err := exp.client.UploadTempImage(ctx, common.RestorePrefix+id, record.Reader, common.DiskFormat(restore.metadata), common.RestoreImageProperties(restore.metadata))
 		if err != nil {
 			return fmt.Errorf("upload disk %q: %w", id, err)
 		}
+		log.Printf("openstack-instance: disk %q: uploaded as image %q", id, image.ID)
 		restore.imageID = image.ID
 		return nil
 
@@ -263,12 +266,18 @@ func rootVolume(metadata *common.ServerMetadata, id string) *volumes.Volume {
 // spawned server is the exception: the server boots from a Glance image.
 func (exp *Exporter) writeDisk(ctx context.Context, id string, restore *diskRestore, record *integration.Record) (bool, error) {
 	if restore.metadata.Origin == common.DiskOriginGlance && exp.attachServerID == "" {
+		log.Printf("openstack-instance: disk %q: root of a spawned server boots from an image; going through Glance", id)
 		return false, nil
 	}
 	resolved, err := exp.client.ResolveDiskTransfer(ctx, exp.transfer, restore.metadata)
-	if err != nil || resolved.Host == nil {
+	if err != nil {
 		return false, err
 	}
+	if resolved.Host == nil {
+		log.Printf("openstack-instance: disk %q: no attach host (openstack_transfer=%s, format %s); going through Glance", id, resolved.Transfer, common.DiskFormat(restore.metadata))
+		return false, nil
+	}
+	log.Printf("openstack-instance: disk %q: attaching a new %d GiB volume to host %q", id, restore.metadata.Volume.Size, resolved.Host.ID)
 	// None of the disk's bytes are read until Copy, so an attach the cloud
 	// refuses still leaves the whole disk for Glance under auto.
 	w, err := exp.client.AttachRestoreVolume(ctx, resolved.Host, restore.metadata)
@@ -358,6 +367,7 @@ func (exp *Exporter) restoreDisk(ctx context.Context, serverID, diskID string, r
 		if restore.imageID == "" {
 			return fmt.Errorf("disk %q: was not restored", diskID)
 		}
+		log.Printf("openstack-instance: disk %q: creating a volume from image %q", diskID, restore.imageID)
 		vol, err := exp.client.CreateVolumeFromImage(ctx, restore.imageID, src)
 		if err != nil {
 			return fmt.Errorf("restore volume %q: %w", diskID, err)
@@ -367,6 +377,7 @@ func (exp *Exporter) restoreDisk(ctx context.Context, serverID, diskID string, r
 		restore.volumeID = vol.ID
 	}
 
+	log.Printf("openstack-instance: disk %q: attaching volume %q to server %q", diskID, restore.volumeID, serverID)
 	err := exp.client.AttachVolume(ctx, serverID, restore.volumeID, volumeDevice(restore.metadata))
 	if err != nil {
 		exp.client.DeleteTempVolume(ctx, restore.volumeID)
