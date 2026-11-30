@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 
 	"github.com/PlakarKorp/integration-sdk"
@@ -44,11 +45,18 @@ type Exporter struct {
 	// attachServerID is the existing Nova server to attach every restored
 	// disk to, or "" to spawn a new one.
 	attachServerID string
+	// transfer is the openstack_transfer option: whether a disk's bytes
+	// are written through a block device or uploaded to Glance.
+	transfer common.Transfer
 }
 
+// diskRestore holds a disk's restored bytes, until the server (for the root
+// disk) or a new volume (for an attached one) is created from them: in a
+// Glance image, or already written to a volume.
 type diskRestore struct {
 	metadata *common.DiskMetadata
 	imageID  string
+	volumeID string
 }
 
 // NewExporter spawns a new server for a bare or proto://spawn location, or
@@ -73,7 +81,7 @@ func NewExporter(ctx context.Context, opts *integration.Options, proto string, p
 	if attachServerID == common.SpawnLocation {
 		attachServerID = ""
 	}
-	return &Exporter{client: clients[0], disks: map[string]*diskRestore{}, attachServerID: attachServerID}, nil
+	return &Exporter{client: clients[0], disks: map[string]*diskRestore{}, attachServerID: attachServerID, transfer: cfg.Transfer}, nil
 }
 
 func (exp *Exporter) Origin() string        { return "" }
@@ -134,7 +142,7 @@ loop:
 			results <- record.Ok()
 
 		default:
-			if err := exp.handleDisk(ctx, record); err != nil {
+			if err := exp.handleDisk(ctx, serverMetadata, record); err != nil {
 				results <- record.Error(err)
 				return err
 			}
@@ -155,11 +163,7 @@ loop:
 		if _, err := exp.client.GetServer(ctx, exp.attachServerID); err != nil {
 			return err
 		}
-		rootSrc := &volumes.Volume{ID: rootID, Size: 0, AvailabilityZone: serverMetadata.Server.AvailabilityZone}
-		if serverMetadata.Flavor != nil {
-			rootSrc.Size = serverMetadata.Flavor.Disk
-		}
-		if err := exp.restoreDisk(ctx, exp.attachServerID, rootID, root, rootSrc); err != nil {
+		if err := exp.restoreDisk(ctx, exp.attachServerID, rootID, root, root.metadata.Volume); err != nil {
 			return err
 		}
 		for id, restore := range exp.disks {
@@ -191,9 +195,11 @@ loop:
 	return nil
 }
 
-// handleDisk records a disk's metadata, or uploads its qcow2 to a temporary
-// Glance image, keyed by the volume or root image ID in its path.
-func (exp *Exporter) handleDisk(ctx context.Context, record *integration.Record) error {
+// handleDisk records a disk's metadata, or restores its bytes, keyed by the
+// volume or root image ID in its path: written to a new volume attached to
+// the host as openstack_transfer allows, else uploaded to a temporary Glance
+// image.
+func (exp *Exporter) handleDisk(ctx context.Context, serverMetadata *common.ServerMetadata, record *integration.Record) error {
 	origin, id, name, ok := diskPath(record.Pathname)
 	if !ok {
 		return fmt.Errorf("unsupported path %q", record.Pathname)
@@ -213,12 +219,22 @@ func (exp *Exporter) handleDisk(ctx context.Context, record *integration.Record)
 		if err != nil {
 			return err
 		}
+		if origin == common.DiskOriginGlance {
+			m.Volume = rootVolume(serverMetadata, id)
+		}
 		restore.metadata = m
 		return nil
 
 	case instance.DiskName.MatchString(name):
 		if restore.imageID != "" {
 			return fmt.Errorf("%s: a second disk for %q", record.Pathname, id)
+		}
+		if restore.metadata == nil {
+			return fmt.Errorf("%s before %s", record.Pathname, instance.MetadataName)
+		}
+		written, err := exp.writeDisk(ctx, id, restore, record)
+		if err != nil || written {
+			return err
 		}
 		image, err := exp.client.UploadTempImage(ctx, common.RestorePrefix+id, record.Reader, common.DiskFormat(restore.metadata), common.RestoreImageProperties(restore.metadata))
 		if err != nil {
@@ -230,6 +246,47 @@ func (exp *Exporter) handleDisk(ctx context.Context, record *integration.Record)
 	default:
 		return fmt.Errorf("unsupported path %q", record.Pathname)
 	}
+}
+
+// rootVolume is the volume a Glance-origin root disk is restored to, which
+// never had a real Cinder volume behind it: sized from the server's flavor.
+func rootVolume(metadata *common.ServerMetadata, id string) *volumes.Volume {
+	vol := &volumes.Volume{ID: id, AvailabilityZone: metadata.Server.AvailabilityZone}
+	if metadata.Flavor != nil {
+		vol.Size = metadata.Flavor.Disk
+	}
+	return vol
+}
+
+// writeDisk writes the disk to a new volume attached to the host, as
+// openstack_transfer allows, and reports whether it did. The root disk of a
+// spawned server is the exception: the server boots from a Glance image.
+func (exp *Exporter) writeDisk(ctx context.Context, id string, restore *diskRestore, record *integration.Record) (bool, error) {
+	if restore.metadata.Origin == common.DiskOriginGlance && exp.attachServerID == "" {
+		return false, nil
+	}
+	resolved, err := exp.client.ResolveDiskTransfer(ctx, exp.transfer, restore.metadata)
+	if err != nil || resolved.Host == nil {
+		return false, err
+	}
+	// None of the disk's bytes are read until Copy, so an attach the cloud
+	// refuses still leaves the whole disk for Glance under auto.
+	w, err := exp.client.AttachRestoreVolume(ctx, resolved.Host, restore.metadata)
+	switch {
+	case err == nil:
+	case resolved.Transfer == common.TransferAttach:
+		return false, fmt.Errorf("openstack_transfer=attach: disk %q: %w", id, err)
+	default:
+		log.Printf("openstack-instance: disk %q: %v; restoring it through Glance", id, err)
+		return false, nil
+	}
+	log.Printf("openstack-instance: writing disk %q to new volume %q through server %q", id, w.Volume().ID, resolved.Host.ID)
+	vol, err := w.Copy(ctx, record.Reader)
+	if err != nil {
+		return false, fmt.Errorf("write disk %q: %w", id, err)
+	}
+	restore.volumeID = vol.ID
+	return true, nil
 }
 
 // rootDisk returns the snapshot's one Glance-origin disk: the server's root.
@@ -248,8 +305,8 @@ func (exp *Exporter) rootDisk() (*diskRestore, string, error) {
 		return nil, "", errors.New("the snapshot has no root disk")
 	}
 	root := exp.disks[rootID]
-	if root.imageID == "" {
-		return nil, "", fmt.Errorf("root disk %q: image was not uploaded", rootID)
+	if root.imageID == "" && root.volumeID == "" {
+		return nil, "", fmt.Errorf("root disk %q: was not restored", rootID)
 	}
 	return root, rootID, nil
 }
@@ -291,35 +348,44 @@ func (exp *Exporter) spawnServer(ctx context.Context, metadata *common.ServerMet
 	})
 }
 
-// restoreDisk creates a volume from a disk's restore image and attaches it
-// to serverID. src is the disk's own volume metadata for a Cinder-origin
-// disk, or one synthesized from the server's flavor for the Glance-origin
-// root disk, which never had a real Cinder volume behind it.
+// restoreDisk attaches a disk's volume to serverID, creating it from the
+// disk's restore image unless the disk was already written to one. src is
+// the disk's own volume metadata for a Cinder-origin disk, or one
+// synthesized from the server's flavor for the Glance-origin root disk,
+// which never had a real Cinder volume behind it.
 func (exp *Exporter) restoreDisk(ctx context.Context, serverID, diskID string, restore *diskRestore, src *volumes.Volume) error {
-	if restore.imageID == "" {
-		return fmt.Errorf("disk %q: image was not uploaded", diskID)
+	if restore.volumeID == "" {
+		if restore.imageID == "" {
+			return fmt.Errorf("disk %q: was not restored", diskID)
+		}
+		vol, err := exp.client.CreateVolumeFromImage(ctx, restore.imageID, src)
+		if err != nil {
+			return fmt.Errorf("restore volume %q: %w", diskID, err)
+		}
+		exp.client.DeleteTempImage(ctx, restore.imageID)
+		restore.imageID = ""
+		restore.volumeID = vol.ID
 	}
 
-	vol, err := exp.client.CreateVolumeFromImage(ctx, restore.imageID, src)
+	err := exp.client.AttachVolume(ctx, serverID, restore.volumeID, volumeDevice(restore.metadata))
 	if err != nil {
-		return fmt.Errorf("restore volume %q: %w", diskID, err)
+		exp.client.DeleteTempVolume(ctx, restore.volumeID)
 	}
-	exp.client.DeleteTempImage(ctx, restore.imageID)
-	restore.imageID = ""
-
-	if err := exp.client.AttachVolume(ctx, serverID, vol.ID, volumeDevice(restore.metadata)); err != nil {
-		exp.client.DeleteTempVolume(ctx, vol.ID)
-		return err
-	}
-	return nil
+	restore.volumeID = ""
+	return err
 }
 
-// Close deletes the restore images a failed restore left behind.
+// Close deletes the restore images and written volumes a failed restore left
+// behind.
 func (exp *Exporter) Close(ctx context.Context) error {
 	for _, restore := range exp.disks {
 		if restore.imageID != "" {
 			exp.client.DeleteTempImage(ctx, restore.imageID)
 			restore.imageID = ""
+		}
+		if restore.volumeID != "" {
+			exp.client.DeleteTempVolume(ctx, restore.volumeID)
+			restore.volumeID = ""
 		}
 	}
 	return nil

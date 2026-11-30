@@ -53,6 +53,26 @@ func ValidateWriteAttachment(metadata *DiskMetadata) error {
 	return nil
 }
 
+// ResolveDiskTransfer resolves the transfer for one disk: glance returns at
+// once. Otherwise the disk must be writable to a block device and the host
+// pass the preflight; under auto, a disk or host that fails goes through
+// Glance, under attach it is an error.
+func (c *Client) ResolveDiskTransfer(ctx context.Context, transfer Transfer, metadata *DiskMetadata) (ResolvedTransfer, error) {
+	resolved := ResolvedTransfer{Transfer: transfer}
+	if transfer == TransferGlance {
+		return resolved, nil
+	}
+	err := ValidateWriteAttachment(metadata)
+	switch {
+	case err == nil:
+		return c.ResolveTransfer(ctx, transfer)
+	case transfer == TransferAttach:
+		return resolved, fmt.Errorf("openstack_transfer=attach: volume %q: %w; glance or auto restores it through Glance", metadata.Volume.ID, err)
+	default:
+		return resolved, nil
+	}
+}
+
 // VolumeWrite is a new, empty volume attached to the host, with the device
 // it turns up as checked writable, waiting for the disk's bytes.
 type VolumeWrite struct {

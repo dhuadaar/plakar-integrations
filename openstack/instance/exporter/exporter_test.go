@@ -31,6 +31,7 @@ import (
 	"github.com/PlakarKorp/integration-sdk"
 	"github.com/PlakarKorp/integrations/openstack/block"
 	"github.com/PlakarKorp/integrations/openstack/common"
+	"github.com/PlakarKorp/integrations/openstack/common/attach"
 	"github.com/PlakarKorp/integrations/openstack/common/keystonetest"
 	"github.com/PlakarKorp/integrations/openstack/instance"
 	"github.com/gophercloud/gophercloud/v2/openstack/blockstorage/v3/volumes"
@@ -428,4 +429,75 @@ func TestDiskPath(t *testing.T) {
 			assert.Equal(t, tt.name, name)
 		})
 	}
+}
+
+// onCloudExporter makes the test host a Nova server of cloud and returns an
+// exporter restoring onto server-1, under the given openstack_transfer.
+func onCloudExporter(t *testing.T, cloud *keystonetest.Cloud, transfer string) integration.Exporter {
+	t.Helper()
+	savedURL, savedDir := attach.MetadataURL, attach.DeviceDir
+	attach.MetadataURL, attach.DeviceDir = cloud.MetadataURL, cloud.DeviceDir
+	t.Cleanup(func() { attach.MetadataURL, attach.DeviceDir = savedURL, savedDir })
+
+	cloud.HostID = "host-1"
+	cloud.Overrule("GET /compute/servers/{id}", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, `{"server":{"id":"`+r.PathValue("id")+`","status":"ACTIVE"}}`)
+	})
+	p := params(cloud.AuthURL, "openstack-instance://server-1")
+	p["openstack_transfer"] = transfer
+	exp, err := NewExporter(t.Context(), nil, instance.Protocol, p)
+	require.NoError(t, err)
+	return exp
+}
+
+func rawDiskRecords(t *testing.T) []*integration.Record {
+	t.Helper()
+	root, data := rootDiskMetadata(), volumeDiskMetadata()
+	root.DiskFormat, data.DiskFormat = "raw", "raw"
+	return []*integration.Record{
+		rootRecord(),
+		serverMetadataRecord(t, serverMetadata()),
+		dirRecord("/block-storage"),
+		dirRecord("/block-storage/glance-orig-image"),
+		diskMetadataRecord(t, "/block-storage/glance-orig-image", root),
+		record(nil, "/block-storage/glance-orig-image/"+block.DiskName("disk", "raw"), disk),
+		dirRecord("/block-storage/cinder-vol-1"),
+		diskMetadataRecord(t, "/block-storage/cinder-vol-1", data),
+		record(nil, "/block-storage/cinder-vol-1/"+block.DiskName("disk", "raw"), disk),
+	}
+}
+
+// On a Nova server of the cloud, raw disks are written to new volumes
+// attached to the host, then attached to the existing server: no image.
+func TestExportWritesDisksToExistingServer(t *testing.T) {
+	cloud := keystonetest.NewCloud(t)
+	cloud.DetachingPolls = 1
+	exp := onCloudExporter(t, cloud, "attach")
+
+	results, err := exportAll(t.Context(), exp, rawDiskRecords(t)...)
+	require.NoError(t, err)
+	for _, r := range results {
+		require.NoError(t, r.Err, r.Record.Pathname)
+	}
+
+	assert.Empty(t, cloud.Uploads(), "no image")
+	attached := cloud.Attached()
+	require.Len(t, attached, 2, "both volumes are on the server, none on the host")
+	for _, id := range attached {
+		assert.Equal(t, disk, cloud.Written(id))
+	}
+	require.NoError(t, exp.Close(t.Context()))
+}
+
+// Off the cloud, attach fails the restore before any image is made.
+func TestExportAttachNeedsANovaHost(t *testing.T) {
+	cloud := keystonetest.NewCloud(t)
+	exp := onCloudExporter(t, cloud, "attach")
+	cloud.HostID = ""
+
+	_, err := exportAll(t.Context(), exp, rawDiskRecords(t)...)
+	require.ErrorContains(t, err, "openstack_transfer=attach")
+	assert.Empty(t, cloud.Uploads())
+	require.NoError(t, exp.Close(t.Context()))
+	assert.Empty(t, cloud.Leftovers())
 }
